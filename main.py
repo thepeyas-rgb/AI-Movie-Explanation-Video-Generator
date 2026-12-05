@@ -1,10 +1,10 @@
-
 import os
 import json
 import uuid
 import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import List, Optional
 
 import boto3
 from botocore.config import Config
@@ -13,19 +13,19 @@ from boto3.s3.transfer import TransferConfig
 
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 
-# ==============================
+# =====================================
 # CONFIGURATION
-# ==============================
+# =====================================
 
-MAX_MOVIE_BYTES = int(
-    os.getenv("MAX_MOVIE_BYTES", str(20 * 1024**3))
-)
-
-MAX_AUDIO_BYTES = int(
-    os.getenv("MAX_AUDIO_BYTES", str(500 * 1024**2))
-)
+MAX_MOVIE_BYTES = int(os.getenv(
+    "MAX_MOVIE_BYTES", str(20 * 1024**3)
+))
+MAX_AUDIO_BYTES = int(os.getenv(
+    "MAX_AUDIO_BYTES", str(500 * 1024**2)
+))
 
 CHUNK_SIZE = 64 * 1024 * 1024
 
@@ -33,27 +33,28 @@ BUCKET_NAME = os.getenv("S3_BUCKET_NAME")
 ENDPOINT_URL = os.getenv("S3_ENDPOINT_URL")
 REGION = os.getenv("AWS_DEFAULT_REGION", "us-east-005")
 
-
 app = FastAPI(
     title="SH Film Hub AI Studio API",
-    version="0.3.0"
+    version="0.4.0"
 )
 
-
-origins = os.getenv("CORS_ORIGINS", "*").split(",")
+origins = os.getenv(
+    "CORS_ORIGINS",
+    "https://thepeyas-rgb.github.io"
+).split(",")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[origin.strip() for origin in origins],
+    allow_origins=[x.strip() for x in origins],
     allow_credentials=False,
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
 
 
-# ==============================
-# BACKBLAZE B2 CONNECTION
-# ==============================
+# =====================================
+# B2 CONNECTION
+# =====================================
 
 def get_s3_client():
 
@@ -66,9 +67,7 @@ def get_s3_client():
         BUCKET_NAME,
         ENDPOINT_URL
     ]):
-        raise RuntimeError(
-            "Backblaze B2 environment variables are missing."
-        )
+        raise RuntimeError("B2 environment variables missing.")
 
     return boto3.client(
         "s3",
@@ -92,11 +91,15 @@ TRANSFER_CONFIG = TransferConfig(
 )
 
 
-# ==============================
-# FILE HELPERS
-# ==============================
+# =====================================
+# GENERAL HELPERS
+# =====================================
 
-def safe_suffix(filename: str, fallback: str) -> str:
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def safe_suffix(filename, fallback):
 
     suffix = Path(filename or "").suffix.lower()
 
@@ -106,44 +109,11 @@ def safe_suffix(filename: str, fallback: str) -> str:
     return suffix
 
 
-def get_upload_size(upload: UploadFile) -> int:
+def save_json(key, data):
 
-    upload.file.seek(0, os.SEEK_END)
-    size = upload.file.tell()
-    upload.file.seek(0)
+    body = json.dumps(data, indent=2).encode("utf-8")
 
-    return size
-
-
-def upload_to_b2(upload, object_key, content_type):
-
-    client = get_s3_client()
-
-    upload.seek(0)
-
-    client.upload_fileobj(
-        upload,
-        BUCKET_NAME,
-        object_key,
-        ExtraArgs={
-            "ContentType": content_type or "application/octet-stream"
-        },
-        Config=TRANSFER_CONFIG
-    )
-
-
-def save_project_metadata(record):
-
-    client = get_s3_client()
-
-    key = f"projects/{record['project_id']}/project.json"
-
-    body = json.dumps(
-        record,
-        indent=2
-    ).encode("utf-8")
-
-    client.put_object(
+    get_s3_client().put_object(
         Bucket=BUCKET_NAME,
         Key=key,
         Body=body,
@@ -151,14 +121,10 @@ def save_project_metadata(record):
     )
 
 
-def read_project_metadata(project_id):
-
-    client = get_s3_client()
-
-    key = f"projects/{project_id}/project.json"
+def read_json(key):
 
     try:
-        response = client.get_object(
+        response = get_s3_client().get_object(
             Bucket=BUCKET_NAME,
             Key=key
         )
@@ -174,31 +140,82 @@ def read_project_metadata(project_id):
         ).get("Code", "")
 
         if code in ("NoSuchKey", "404", "NotFound"):
-            raise HTTPException(
-                status_code=404,
-                detail="Project not found."
-            )
+            raise HTTPException(404, "Record not found.")
 
         raise
 
 
-def delete_b2_object(object_key):
+def save_project_metadata(record):
+
+    save_json(
+        f"projects/{record['project_id']}/project.json",
+        record
+    )
+
+
+def read_project_metadata(project_id):
+
+    return read_json(
+        f"projects/{project_id}/project.json"
+    )
+
+
+def get_upload_session(session_id):
 
     try:
-        client = get_s3_client()
+        uuid.UUID(session_id)
+    except ValueError:
+        raise HTTPException(400, "Invalid upload session ID.")
 
-        client.delete_object(
+    return read_json(
+        f"upload-sessions/{session_id}.json"
+    )
+
+
+def delete_b2_object(key):
+
+    try:
+        get_s3_client().delete_object(
             Bucket=BUCKET_NAME,
-            Key=object_key
+            Key=key
         )
-
     except Exception:
         pass
 
 
-# ==============================
+# =====================================
+# REQUEST MODELS
+# =====================================
+
+class InitiateRequest(BaseModel):
+    project_id: Optional[str] = None
+    file_type: str
+    filename: str
+    content_type: str = "application/octet-stream"
+    file_size: int
+
+
+class PartURLRequest(BaseModel):
+    part_number: int
+
+
+class CompletedPart(BaseModel):
+    PartNumber: int
+    ETag: str
+
+
+class CompleteUploadRequest(BaseModel):
+    parts: List[CompletedPart]
+
+
+class FinalizeProjectRequest(BaseModel):
+    movie_upload_id: str
+    narration_upload_id: str
+
+
+# =====================================
 # HEALTH CHECK
-# ==============================
+# =====================================
 
 @app.get("/api/health")
 async def health():
@@ -206,13 +223,386 @@ async def health():
     return {
         "status": "ok",
         "service": "SH Film Hub AI Studio API",
-        "storage": "Backblaze B2"
+        "storage": "Backblaze B2",
+        "version": "0.4.0"
     }
 
 
-# ==============================
-# CREATE PROJECT
-# ==============================
+# =====================================
+# INITIATE MULTIPART UPLOAD
+# =====================================
+
+@app.post("/api/uploads/initiate")
+async def initiate_upload(data: InitiateRequest):
+
+    if data.file_type not in ("movie", "narration"):
+        raise HTTPException(400, "Invalid file type.")
+
+    if data.file_size <= 0:
+        raise HTTPException(400, "File is empty.")
+
+    if data.file_type == "movie":
+        if data.file_size > MAX_MOVIE_BYTES:
+            raise HTTPException(413, "Movie is too large.")
+
+        allowed = {
+            ".mkv", ".mp4", ".mov",
+            ".avi", ".webm"
+        }
+
+        fallback = ".video"
+
+    else:
+        if data.file_size > MAX_AUDIO_BYTES:
+            raise HTTPException(413, "Narration is too large.")
+
+        allowed = {
+            ".mp3", ".wav", ".m4a",
+            ".aac", ".ogg", ".flac"
+        }
+
+        fallback = ".audio"
+
+    suffix = safe_suffix(data.filename, fallback)
+
+    if suffix not in allowed and suffix != fallback:
+        raise HTTPException(415, "Unsupported file format.")
+
+    if data.project_id:
+
+        try:
+            project_id = str(uuid.UUID(data.project_id))
+        except ValueError:
+            raise HTTPException(400, "Invalid project ID.")
+
+    else:
+        project_id = str(uuid.uuid4())
+
+    session_id = str(uuid.uuid4())
+
+    object_key = (
+        f"projects/{project_id}/"
+        f"{data.file_type}{suffix}"
+    )
+
+    total_parts = (
+        data.file_size + CHUNK_SIZE - 1
+    ) // CHUNK_SIZE
+
+    if total_parts > 10000:
+        raise HTTPException(413, "Too many upload parts.")
+
+    client = get_s3_client()
+
+    try:
+
+        result = await asyncio.to_thread(
+            client.create_multipart_upload,
+            Bucket=BUCKET_NAME,
+            Key=object_key,
+            ContentType=data.content_type
+        )
+
+        session = {
+            "session_id": session_id,
+            "project_id": project_id,
+            "file_type": data.file_type,
+            "filename": data.filename,
+            "content_type": data.content_type,
+            "file_size": data.file_size,
+            "object_key": object_key,
+            "s3_upload_id": result["UploadId"],
+            "total_parts": total_parts,
+            "status": "initiated",
+            "created_at": now()
+        }
+
+        await asyncio.to_thread(
+            save_json,
+            f"upload-sessions/{session_id}.json",
+            session
+        )
+
+        return {
+            "project_id": project_id,
+            "session_id": session_id,
+            "part_size": CHUNK_SIZE,
+            "total_parts": total_parts,
+            "status": "initiated"
+        }
+
+    except Exception as error:
+
+        raise HTTPException(
+            502,
+            f"Could not initiate B2 upload: {type(error).__name__}"
+        )
+
+
+# =====================================
+# GET PRESIGNED URL FOR EACH PART
+# =====================================
+
+@app.post("/api/uploads/{session_id}/part-url")
+async def get_part_url(
+    session_id: str,
+    data: PartURLRequest
+):
+
+    session = await asyncio.to_thread(
+        get_upload_session,
+        session_id
+    )
+
+    if session["status"] != "initiated":
+        raise HTTPException(409, "Upload is not active.")
+
+    part_number = data.part_number
+
+    if not 1 <= part_number <= session["total_parts"]:
+        raise HTTPException(400, "Invalid part number.")
+
+    client = get_s3_client()
+
+    try:
+
+        url = await asyncio.to_thread(
+            client.generate_presigned_url,
+            "upload_part",
+            Params={
+                "Bucket": BUCKET_NAME,
+                "Key": session["object_key"],
+                "UploadId": session["s3_upload_id"],
+                "PartNumber": part_number
+            },
+            ExpiresIn=3600
+        )
+
+        return {
+            "part_number": part_number,
+            "url": url,
+            "expires_in": 3600
+        }
+
+    except Exception as error:
+
+        raise HTTPException(
+            502,
+            f"Could not create upload URL: {type(error).__name__}"
+        )
+
+
+# =====================================
+# COMPLETE ONE FILE UPLOAD
+# =====================================
+
+@app.post("/api/uploads/{session_id}/complete")
+async def complete_upload(
+    session_id: str,
+    data: CompleteUploadRequest
+):
+
+    session = await asyncio.to_thread(
+        get_upload_session,
+        session_id
+    )
+
+    if session["status"] == "completed":
+        return {"status": "completed"}
+
+    if session["status"] != "initiated":
+        raise HTTPException(409, "Upload is not active.")
+
+    if len(data.parts) != session["total_parts"]:
+        raise HTTPException(400, "Missing upload parts.")
+
+    numbers = [p.PartNumber for p in data.parts]
+
+    if sorted(numbers) != list(
+        range(1, session["total_parts"] + 1)
+    ):
+        raise HTTPException(400, "Invalid part sequence.")
+
+    parts = [
+        {
+            "PartNumber": p.PartNumber,
+            "ETag": p.ETag
+        }
+        for p in sorted(data.parts, key=lambda p: p.PartNumber)
+    ]
+
+    client = get_s3_client()
+
+    try:
+
+        await asyncio.to_thread(
+            client.complete_multipart_upload,
+            Bucket=BUCKET_NAME,
+            Key=session["object_key"],
+            UploadId=session["s3_upload_id"],
+            MultipartUpload={"Parts": parts}
+        )
+
+        session["status"] = "completed"
+        session["completed_at"] = now()
+
+        await asyncio.to_thread(
+            save_json,
+            f"upload-sessions/{session_id}.json",
+            session
+        )
+
+        return {
+            "status": "completed",
+            "session_id": session_id,
+            "project_id": session["project_id"]
+        }
+
+    except Exception as error:
+
+        raise HTTPException(
+            502,
+            f"Could not complete upload: {type(error).__name__}"
+        )
+
+
+# =====================================
+# FINALIZE PROJECT
+# =====================================
+
+@app.post("/api/projects/{project_id}/finalize")
+async def finalize_project(
+    project_id: str,
+    data: FinalizeProjectRequest
+):
+
+    try:
+        project_id = str(uuid.UUID(project_id))
+    except ValueError:
+        raise HTTPException(400, "Invalid project ID.")
+
+    movie = await asyncio.to_thread(
+        get_upload_session,
+        data.movie_upload_id
+    )
+
+    narration = await asyncio.to_thread(
+        get_upload_session,
+        data.narration_upload_id
+    )
+
+    if movie["project_id"] != project_id:
+        raise HTTPException(400, "Movie project mismatch.")
+
+    if narration["project_id"] != project_id:
+        raise HTTPException(400, "Narration project mismatch.")
+
+    if movie["file_type"] != "movie":
+        raise HTTPException(400, "Invalid movie upload.")
+
+    if narration["file_type"] != "narration":
+        raise HTTPException(400, "Invalid narration upload.")
+
+    if movie["status"] != "completed":
+        raise HTTPException(409, "Movie upload is incomplete.")
+
+    if narration["status"] != "completed":
+        raise HTTPException(409, "Narration upload is incomplete.")
+
+    record = {
+        "project_id": project_id,
+        "status": "uploaded",
+        "created_at": now(),
+        "storage": "backblaze_b2",
+
+        "movie": {
+            "filename": movie["filename"],
+            "bytes": movie["file_size"],
+            "stored_as": Path(movie["object_key"]).name,
+            "storage_key": movie["object_key"]
+        },
+
+        "narration": {
+            "filename": narration["filename"],
+            "bytes": narration["file_size"],
+            "stored_as": Path(narration["object_key"]).name,
+            "storage_key": narration["object_key"]
+        },
+
+        "settings": {
+            "resolution": "1080p",
+            "workflow": "review_before_export",
+            "normal_scene_max_seconds": 3,
+            "slow_motion_exception_seconds": [3, 4],
+            "original_movie_audio": "removed",
+            "final_audio": "narration_only"
+        }
+    }
+
+    try:
+
+        await asyncio.to_thread(
+            save_project_metadata,
+            record
+        )
+
+        return record
+
+    except Exception as error:
+
+        raise HTTPException(
+            502,
+            f"Could not finalize project: {type(error).__name__}"
+        )
+
+
+# =====================================
+# ABORT UPLOAD
+# =====================================
+
+@app.post("/api/uploads/{session_id}/abort")
+async def abort_upload(session_id: str):
+
+    session = await asyncio.to_thread(
+        get_upload_session,
+        session_id
+    )
+
+    if session["status"] == "completed":
+        raise HTTPException(409, "Upload already completed.")
+
+    client = get_s3_client()
+
+    try:
+
+        await asyncio.to_thread(
+            client.abort_multipart_upload,
+            Bucket=BUCKET_NAME,
+            Key=session["object_key"],
+            UploadId=session["s3_upload_id"]
+        )
+
+        session["status"] = "aborted"
+
+        await asyncio.to_thread(
+            save_json,
+            f"upload-sessions/{session_id}.json",
+            session
+        )
+
+        return {"status": "aborted"}
+
+    except Exception as error:
+
+        raise HTTPException(
+            502,
+            f"Could not abort upload: {type(error).__name__}"
+        )
+
+
+# =====================================
+# OLD UPLOAD API (BACKWARD COMPATIBILITY)
+# =====================================
 
 @app.post("/api/projects")
 async def create_project(
@@ -220,55 +610,31 @@ async def create_project(
     narration: UploadFile = File(...)
 ):
 
-    movie_type = (
-        movie.content_type or ""
-    ).lower()
-
-    audio_type = (
-        narration.content_type or ""
-    ).lower()
-
-    movie_ext = Path(
-        movie.filename or ""
-    ).suffix.lower()
-
-    audio_ext = Path(
-        narration.filename or ""
-    ).suffix.lower()
+    movie_type = (movie.content_type or "").lower()
+    audio_type = (narration.content_type or "").lower()
 
     allowed_video = {
-        ".mkv", ".mp4", ".mov",
-        ".avi", ".webm"
+        ".mkv", ".mp4", ".mov", ".avi", ".webm"
     }
 
     allowed_audio = {
-        ".mp3", ".wav", ".m4a",
-        ".aac", ".ogg", ".flac"
+        ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"
     }
+
+    movie_ext = Path(movie.filename or "").suffix.lower()
+    audio_ext = Path(narration.filename or "").suffix.lower()
 
     if not (
         movie_type.startswith("video/")
         or movie_ext in allowed_video
     ):
-        await movie.close()
-        await narration.close()
-
-        raise HTTPException(
-            status_code=415,
-            detail="Movie must be a supported video file."
-        )
+        raise HTTPException(415, "Unsupported movie format.")
 
     if not (
         audio_type.startswith("audio/")
         or audio_ext in allowed_audio
     ):
-        await movie.close()
-        await narration.close()
-
-        raise HTTPException(
-            status_code=415,
-            detail="Narration must be a supported audio file."
-        )
+        raise HTTPException(415, "Unsupported narration format.")
 
     project_id = str(uuid.uuid4())
 
@@ -282,70 +648,55 @@ async def create_project(
         + safe_suffix(narration.filename, ".audio")
     )
 
-    uploaded_keys = []
+    uploaded = []
 
     try:
 
-        # Check file sizes without loading files into RAM.
+        movie.file.seek(0, os.SEEK_END)
+        movie_size = movie.file.tell()
+        movie.file.seek(0)
 
-        movie_size = get_upload_size(movie)
-        audio_size = get_upload_size(narration)
+        narration.file.seek(0, os.SEEK_END)
+        audio_size = narration.file.tell()
+        narration.file.seek(0)
 
-        if movie_size == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="Movie file is empty."
-            )
-
-        if audio_size == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="Narration file is empty."
-            )
+        if not movie_size or not audio_size:
+            raise HTTPException(400, "An uploaded file is empty.")
 
         if movie_size > MAX_MOVIE_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail="Movie exceeds the configured upload limit."
-            )
+            raise HTTPException(413, "Movie is too large.")
 
         if audio_size > MAX_AUDIO_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail="Narration exceeds the configured upload limit."
-            )
+            raise HTTPException(413, "Narration is too large.")
 
-        # Upload movie to Backblaze B2.
+        client = get_s3_client()
 
         await asyncio.to_thread(
-            upload_to_b2,
+            client.upload_fileobj,
             movie.file,
+            BUCKET_NAME,
             movie_key,
-            movie_type
+            ExtraArgs={"ContentType": movie_type or "application/octet-stream"},
+            Config=TRANSFER_CONFIG
         )
 
-        uploaded_keys.append(movie_key)
-
-        # Upload narration to Backblaze B2.
+        uploaded.append(movie_key)
 
         await asyncio.to_thread(
-            upload_to_b2,
+            client.upload_fileobj,
             narration.file,
+            BUCKET_NAME,
             audio_key,
-            audio_type
+            ExtraArgs={"ContentType": audio_type or "application/octet-stream"},
+            Config=TRANSFER_CONFIG
         )
 
-        uploaded_keys.append(audio_key)
-
-        # Project information.
+        uploaded.append(audio_key)
 
         record = {
             "project_id": project_id,
             "status": "uploaded",
-            "created_at": datetime.now(
-                timezone.utc
-            ).isoformat(),
-
+            "created_at": now(),
             "storage": "backblaze_b2",
 
             "movie": {
@@ -372,8 +723,6 @@ async def create_project(
             }
         }
 
-        # Save project metadata in B2.
-
         await asyncio.to_thread(
             save_project_metadata,
             record
@@ -382,28 +731,17 @@ async def create_project(
         return record
 
     except HTTPException:
-        for key in uploaded_keys:
-            await asyncio.to_thread(
-                delete_b2_object,
-                key
-            )
+        for key in uploaded:
+            await asyncio.to_thread(delete_b2_object, key)
         raise
 
     except Exception as error:
-
-        for key in uploaded_keys:
-            await asyncio.to_thread(
-                delete_b2_object,
-                key
-            )
+        for key in uploaded:
+            await asyncio.to_thread(delete_b2_object, key)
 
         raise HTTPException(
-            status_code=502,
-            detail=(
-                "Backblaze B2 upload failed. "
-                "Check storage credentials and bucket permissions. "
-                f"Error: {type(error).__name__}"
-            )
+            502,
+            f"B2 upload failed: {type(error).__name__}"
         )
 
     finally:
@@ -411,24 +749,19 @@ async def create_project(
         await narration.close()
 
 
-# ==============================
+# =====================================
 # GET PROJECT
-# ==============================
+# =====================================
 
 @app.get("/api/projects/{project_id}")
 async def get_project(project_id: str):
 
     try:
-        uuid.UUID(project_id)
-
+        project_id = str(uuid.UUID(project_id))
     except ValueError:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid project ID."
-        )
+        raise HTTPException(400, "Invalid project ID.")
 
     try:
-
         return await asyncio.to_thread(
             read_project_metadata,
             project_id
@@ -440,9 +773,6 @@ async def get_project(project_id: str):
     except Exception as error:
 
         raise HTTPException(
-            status_code=502,
-            detail=(
-                "Could not read project from Backblaze B2. "
-                f"Error: {type(error).__name__}"
-            )
+            502,
+            f"Could not read project: {type(error).__name__}"
         )
