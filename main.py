@@ -1,6 +1,7 @@
 import os
 import json
 import uuid
+import secrets
 import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,7 +12,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from boto3.s3.transfer import TransferConfig
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -35,7 +36,7 @@ REGION = os.getenv("AWS_DEFAULT_REGION", "us-east-005")
 
 app = FastAPI(
     title="SH Film Hub AI Studio API",
-    version="0.5.0"
+    version="0.6.0"
 )
 
 origins = os.getenv(
@@ -224,7 +225,7 @@ async def health():
         "status": "ok",
         "service": "SH Film Hub AI Studio API",
         "storage": "Backblaze B2",
-        "version": "0.5.0"
+        "version": "0.6.0"
     }
 
 
@@ -874,3 +875,115 @@ async def get_processing_job(job_id: str):
     return await asyncio.to_thread(
         read_job_metadata, job_id
     )
+# =====================================
+# SECURE WORKER API - VERSION 0.6.0
+# =====================================
+
+class WorkerStatusRequest(BaseModel):
+    status: str
+    stage: str
+    progress: int
+    error: Optional[str] = None
+    output: Optional[dict] = None
+
+
+def verify_worker_secret(secret):
+    expected = os.getenv("WORKER_SECRET")
+
+    if not expected or not secret:
+        raise HTTPException(401, "Worker authentication required.")
+
+    if not secrets.compare_digest(expected, secret):
+        raise HTTPException(403, "Invalid worker secret.")
+
+
+@app.post("/api/worker/jobs/{job_id}/claim")
+async def worker_claim_job(
+    job_id: str,
+    x_worker_secret: Optional[str] = Header(None)
+):
+    verify_worker_secret(x_worker_secret)
+
+    try:
+        job_id = str(uuid.UUID(job_id))
+    except ValueError:
+        raise HTTPException(400, "Invalid job ID.")
+
+    job = await asyncio.to_thread(read_job_metadata, job_id)
+
+    if job["status"] != "queued":
+        raise HTTPException(409, "Job is not available.")
+
+    job["status"] = "processing"
+    job["stage"] = "worker_started"
+    job["progress"] = 1
+    job["attempts"] = job.get("attempts", 0) + 1
+    job["updated_at"] = now()
+
+    await asyncio.to_thread(
+        save_json,
+        f"jobs/{job_id}/job.json",
+        job
+    )
+
+    return job
+
+
+@app.post("/api/worker/jobs/{job_id}/status")
+async def worker_update_job(
+    job_id: str,
+    data: WorkerStatusRequest,
+    x_worker_secret: Optional[str] = Header(None)
+):
+    verify_worker_secret(x_worker_secret)
+
+    try:
+        job_id = str(uuid.UUID(job_id))
+    except ValueError:
+        raise HTTPException(400, "Invalid job ID.")
+
+    if data.status not in ("processing", "completed", "failed"):
+        raise HTTPException(400, "Invalid job status.")
+
+    if not 0 <= data.progress <= 100:
+        raise HTTPException(400, "Progress must be between 0 and 100.")
+
+    if not data.stage or len(data.stage) > 100:
+        raise HTTPException(400, "Invalid processing stage.")
+
+    job = await asyncio.to_thread(read_job_metadata, job_id)
+
+    if job["status"] != "processing":
+        raise HTTPException(409, "Job is not being processed.")
+
+    job["status"] = data.status
+    job["stage"] = data.stage
+    job["progress"] = data.progress
+    job["updated_at"] = now()
+
+    if data.error:
+        job["error"] = data.error
+
+    if data.output is not None:
+        job["output"] = data.output
+
+    await asyncio.to_thread(
+        save_json,
+        f"jobs/{job_id}/job.json",
+        job
+    )
+
+    project = await asyncio.to_thread(
+        read_project_metadata,
+        job["project_id"]
+    )
+
+    project["status"] = data.status
+    project["updated_at"] = now()
+
+    await asyncio.to_thread(
+        save_project_metadata,
+        project
+    )
+
+    return job
