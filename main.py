@@ -224,7 +224,7 @@ async def health():
         "status": "ok",
         "service": "SH Film Hub AI Studio API",
         "storage": "Backblaze B2",
-        "version": "0.4.0"
+        "version": "0.5.0"
     }
 
 
