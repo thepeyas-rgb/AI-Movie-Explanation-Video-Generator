@@ -35,7 +35,7 @@ REGION = os.getenv("AWS_DEFAULT_REGION", "us-east-005")
 
 app = FastAPI(
     title="SH Film Hub AI Studio API",
-    version="0.4.0"
+    version="0.5.0"
 )
 
 origins = os.getenv(
@@ -776,3 +776,101 @@ async def get_project(project_id: str):
             502,
             f"Could not read project: {type(error).__name__}"
         )
+# =====================================
+# AI PROCESSING JOB API - VERSION 0.5.0
+# =====================================
+
+def read_job_metadata(job_id):
+    return read_json(f"jobs/{job_id}/job.json")
+
+
+@app.post("/api/projects/{project_id}/process")
+async def start_processing(project_id: str):
+
+    try:
+        project_id = str(uuid.UUID(project_id))
+    except ValueError:
+        raise HTTPException(400, "Invalid project ID.")
+
+    project = await asyncio.to_thread(
+        read_project_metadata, project_id
+    )
+
+    if project.get("status") not in ("uploaded", "queued", "failed"):
+        raise HTTPException(
+            409, "Project is not ready for processing."
+        )
+
+    # Return existing active job instead of creating duplicates.
+    existing_id = project.get("processing_job_id")
+
+    if existing_id:
+        try:
+            existing_job = await asyncio.to_thread(
+                read_job_metadata, existing_id
+            )
+
+            if existing_job.get("status") in (
+                "queued", "processing"
+            ):
+                return existing_job
+
+        except HTTPException:
+            pass
+
+    job_id = str(uuid.uuid4())
+    timestamp = now()
+
+    job = {
+        "job_id": job_id,
+        "project_id": project_id,
+        "status": "queued",
+        "stage": "waiting_for_worker",
+        "progress": 0,
+        "created_at": timestamp,
+        "updated_at": timestamp,
+        "attempts": 0,
+        "inputs": {
+            "movie": project["movie"]["storage_key"],
+            "narration": project["narration"]["storage_key"]
+        },
+        "settings": project.get("settings", {}),
+        "output": None,
+        "error": None
+    }
+
+    try:
+        await asyncio.to_thread(
+            save_json,
+            f"jobs/{job_id}/job.json",
+            job
+        )
+
+        project["status"] = "queued"
+        project["processing_job_id"] = job_id
+        project["updated_at"] = timestamp
+
+        await asyncio.to_thread(
+            save_project_metadata, project
+        )
+
+        return job
+
+    except Exception as error:
+        raise HTTPException(
+            502,
+            f"Could not create processing job: {type(error).__name__}"
+        )
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_processing_job(job_id: str):
+
+    try:
+        job_id = str(uuid.UUID(job_id))
+    except ValueError:
+        raise HTTPException(400, "Invalid job ID.")
+
+    return await asyncio.to_thread(
+        read_job_metadata, job_id
+    )
